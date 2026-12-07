@@ -1,0 +1,12 @@
+# Local settings and credentials (NEVER commit)
+data.json
+
+# Obsidian workspace / cache
+.obsidian/
+*.log
+
+# OS and editor files
+.DS_Store
+Thumbs.db
+*.swp
+*~
