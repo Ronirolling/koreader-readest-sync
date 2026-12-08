@@ -8,13 +8,14 @@ Sync selected Readest books and highlights into Obsidian, and view reading stati
 - Write each book's notes to its own folder and Markdown file under a configurable folder.
 - WeChat Reading style note template with configurable rendering, including original highlight color markers, softer text backgrounds, timestamps, and comments.
 - A reading statistics view with weekly / monthly / yearly bar charts, an annual heatmap, a reading calendar with book covers, per-book reading time, and per-book daily/hourly details.
-- Three statistics sources: Crosspoint, Readest, or the sum of both.
+- Three note sources: Readest, KOReader via Crosspoint, or merged results deduplicated by highlight text.
+- Three reading statistics sources: Crosspoint, Readest, or the sum of both.
+- Works on desktop and mobile, including iOS, using web-compatible networking and MD5 without Node.js or Electron APIs.
 
 ## Requirements
 
 - An account is required for full access. You must have a [Readest](https://readest.com) account to connect the plugin.
 - A [Crosspoint Sync](https://sync.crosspointreader.com) account is optional and only needed if you choose Crosspoint or the combined statistics source.
-- This plugin is desktop only, because it falls back to Node.js networking when Obsidian's web request is blocked by the OS.
 
 ## Network use
 
