@@ -30,13 +30,40 @@ var ORIGIN = "https://web.readest.com";
 var SUPABASE = "https://readest.supabase.co";
 
 // Obsidian's requestUrl works on both desktop and mobile. The old Node.js
-// fallback was removed so the plugin can run on iOS.
+// fallback was removed so the plugin can run on iOS. Transient failures are
+// retried here instead, which keeps the same code safe on desktop and mobile.
+var RETRY_DELAYS = [300, 900, 1800];
+function isTransientNetworkError(error) {
+  const message = String(error?.message ?? error ?? "");
+  return /ERR_CONNECTION|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|socket hang up|aborted|network|failed to fetch/i.test(message);
+}
+function isRetryableStatus(status) {
+  return status == null || status === 0 || status === 408 || status === 425 || status === 429 || status === 500 || status === 502 || status === 503 || status === 504;
+}
+function waitMs(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
 async function requestWithFallback(options) {
-  const response = await (0, import_obsidian.requestUrl)({ ...options, throw: false });
-  if (!response || response.status == null || response.status === 0) {
-    throw new Error("Network request failed. Check your connection and try again.");
+  let lastError = null;
+  for (let attempt = 0; attempt <= RETRY_DELAYS.length; attempt += 1) {
+    try {
+      const response = await (0, import_obsidian.requestUrl)({ ...options, throw: false });
+      if (!response || isRetryableStatus(response.status)) {
+        const statusLabel = response?.status == null ? "no response" : `HTTP ${response.status}`;
+        throw new Error(`Network request failed (${statusLabel}).`);
+      }
+      return response;
+    } catch (error) {
+      if (!isTransientNetworkError(error) && !/^Network request failed \(/i.test(String(error?.message ?? error ?? ""))) throw error;
+      lastError = error;
+      if (attempt < RETRY_DELAYS.length) {
+        await waitMs(RETRY_DELAYS[attempt]);
+        continue;
+      }
+      throw lastError;
+    }
   }
-  return response;
+  throw lastError ?? new Error("Network request failed.");
 }
 
 var ReadestApi = class {
@@ -2983,9 +3010,11 @@ var DEFAULT_SETTINGS = {
   highlightTextColor: true,
   highlightTemplate: DEFAULT_HIGHLIGHT_TEMPLATE
 };
-var SESSION_SECRET_ID = "readest-selective-sync-session";
+var SESSION_SECRET_ID = "koreader-readest-sync-session";
 var LEGACY_SESSION_SECRET_ID = "readest-highlights-session";
-var CROSSPOINT_KEY_SECRET_ID = "readest-selective-sync-crosspoint-key";
+var LEGACY_PLUGIN_SESSION_SECRET_ID = "readest-selective-sync-session";
+var CROSSPOINT_KEY_SECRET_ID = "koreader-readest-sync-crosspoint-key";
+var LEGACY_CROSSPOINT_KEY_SECRET_ID = "readest-selective-sync-crosspoint-key";
 var ReadestPlugin = class extends import_obsidian4.Plugin {
   settings = DEFAULT_SETTINGS;
   api = new ReadestApi(null);
@@ -3028,15 +3057,21 @@ var ReadestPlugin = class extends import_obsidian4.Plugin {
       highlightTextColor: stored?.highlightTextColor ?? DEFAULT_SETTINGS.highlightTextColor,
       highlightTemplate: migratedHighlightTemplate
     };
+    let crosspointKey = this.app.secretStorage.getSecret(CROSSPOINT_KEY_SECRET_ID) ?? "";
+    if (!crosspointKey) {
+      crosspointKey = this.app.secretStorage.getSecret(LEGACY_CROSSPOINT_KEY_SECRET_ID) ?? "";
+      if (crosspointKey) this.app.secretStorage.setSecret(CROSSPOINT_KEY_SECRET_ID, crosspointKey);
+    }
     this.crosspoint = new CrosspointApi(
       this.settings.crosspointServer,
       this.settings.crosspointUsername,
-      this.app.secretStorage.getSecret(CROSSPOINT_KEY_SECRET_ID) ?? ""
+      crosspointKey
     );
     this.highlightState = stored?.highlightState ?? {};
     let session = readSessionSecret(this.app.secretStorage.getSecret(SESSION_SECRET_ID));
     if (!session) {
-      const legacy = readSessionSecret(this.app.secretStorage.getSecret(LEGACY_SESSION_SECRET_ID));
+      const legacy = readSessionSecret(this.app.secretStorage.getSecret(LEGACY_SESSION_SECRET_ID))
+        ?? readSessionSecret(this.app.secretStorage.getSecret(LEGACY_PLUGIN_SESSION_SECRET_ID));
       if (legacy) {
         session = legacy;
         this.app.secretStorage.setSecret(SESSION_SECRET_ID, JSON.stringify(session));
@@ -3110,11 +3145,11 @@ var ReadestPlugin = class extends import_obsidian4.Plugin {
   openCrosspointSettings() {
     const setting = this.app.setting;
     if (!setting) {
-      new import_obsidian4.Notice("请到 设置 → 第三方插件 → Readest Selective Sync 中填写 Crosspoint 账号。");
+      new import_obsidian4.Notice("请到 设置 → 第三方插件 → Koreader + Readest Sync 中填写 Crosspoint 账号。");
       return;
     }
     setting.open();
-    if (typeof setting.openTabById === "function") setting.openTabById("readest-selective-sync");
+    if (typeof setting.openTabById === "function") setting.openTabById("koreader-readest-sync");
   }
   openStatsModal(onBack) {
     const source = normalizeStatsSource(this.settings.statsSource);
