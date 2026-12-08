@@ -1034,7 +1034,7 @@ var ReadestSettingTab = class extends import_obsidian3.PluginSettingTab {
     const containerEl = this.containerEl;
     containerEl.empty();
     this.cleanups = [];
-    containerEl.createEl("h2", { text: "Koreader + Readest Sync v1.0.6" });
+    containerEl.createEl("h2", { text: "Koreader + Readest Sync v1.0.7" });
     this.renderBookPicker(containerEl);
     containerEl.createEl("h2", { text: "General settings" });
     for (const group of this.getSettingDefinitions()) {
