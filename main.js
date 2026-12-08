@@ -26,68 +26,17 @@ var import_obsidian4 = require("obsidian");
 
 // src/api.ts
 var import_obsidian = require("obsidian");
-var https = require("https");
-var http = require("http");
-var crypto = require("crypto");
 var ORIGIN = "https://web.readest.com";
 var SUPABASE = "https://readest.supabase.co";
 
-// Some Obsidian/Electron builds close the connection to web.readest.com.
-// Fall back to Node's HTTPS stack when that happens.
-function isNetworkFailure(error) {
-  const message = String(error?.message ?? error ?? "");
-  return /ERR_CONNECTION|ECONNRESET|ECONNREFUSED|ENOTFOUND|EAI_AGAIN|ETIMEDOUT|socket hang up|network/i.test(message);
-}
-function nodeRequest(options, redirects = 0) {
-  const target = new URL(options.url);
-  const transport = target.protocol === "http:" ? http : https;
-  const headers = { "User-Agent": "Obsidian-Readest-Sync/1.0", ...(options.headers ?? {}) };
-  return new Promise((resolve, reject) => {
-    const request = transport.request({
-      hostname: target.hostname,
-      port: target.port || void 0,
-      path: `${target.pathname}${target.search}`,
-      method: options.method ?? "GET",
-      headers
-    }, (response) => {
-      if (response.statusCode >= 300 && response.statusCode < 400 && response.headers.location && redirects < 5) {
-        response.resume();
-        nodeRequest({ ...options, url: new URL(response.headers.location, target).toString() }, redirects + 1).then(resolve, reject);
-        return;
-      }
-      const chunks = [];
-      response.on("data", (chunk) => chunks.push(chunk));
-      response.on("end", () => {
-        const buffer = Buffer.concat(chunks);
-        const text = buffer.toString("utf8");
-        let json = null;
-        try {
-          json = JSON.parse(text);
-        } catch {
-        }
-        resolve({
-          status: response.statusCode ?? 0,
-          json,
-          text,
-          arrayBuffer: buffer.buffer.slice(buffer.byteOffset, buffer.byteOffset + buffer.byteLength)
-        });
-      });
-    });
-    request.setTimeout(30000, () => request.destroy(new Error("Request timed out.")));
-    request.on("error", reject);
-    if (options.body) request.write(options.body);
-    request.end();
-  });
-}
+// Obsidian's requestUrl works on both desktop and mobile. The old Node.js
+// fallback was removed so the plugin can run on iOS.
 async function requestWithFallback(options) {
-  try {
-    const response = await (0, import_obsidian.requestUrl)({ ...options, throw: false });
-    if (response && (response.status === 0 || response.status == null)) return await nodeRequest(options);
-    return response;
-  } catch (error) {
-    if (!isNetworkFailure(error)) throw error;
-    return await nodeRequest(options);
+  const response = await (0, import_obsidian.requestUrl)({ ...options, throw: false });
+  if (!response || response.status == null || response.status === 0) {
+    throw new Error("Network request failed. Check your connection and try again.");
   }
+  return response;
 }
 
 var ReadestApi = class {
@@ -344,6 +293,24 @@ var CrosspointApi = class {
   async fetchGlobal() {
     return await this.request("/api/v1/stats/global");
   }
+  async fetchClippings() {
+    const data = await this.request("/api/v1/clippings");
+    return Array.isArray(data?.items) ? data.items : [];
+  }
+  async fetchProgressBooks() {
+    const items = [];
+    let cursor = null;
+    for (let page = 0; page < 50; page += 1) {
+      const query = new URLSearchParams({ limit: "500", include_history: "1" });
+      if (cursor) query.set("cursor", cursor);
+      const data = await this.request(`/api/v1/progress?${query.toString()}`);
+      const batch = Array.isArray(data?.items) ? data.items : [];
+      items.push(...batch);
+      cursor = typeof data?.next === "string" && data.next ? data.next : null;
+      if (!cursor || !batch.length) break;
+    }
+    return items;
+  }
   async requestText(path) {
     if (!this.isReady()) throw new Error("请先在插件设置中填写 Crosspoint 账号和密码。");
     const response = await requestWithFallback({
@@ -396,8 +363,112 @@ function parseSessionExport(text) {
   }
   return sessions.sort((a, b) => a.start - b.start);
 }
+function utf8Bytes(value) {
+  const text = String(value);
+  if (typeof TextEncoder !== "undefined") return new TextEncoder().encode(text);
+  const bytes = [];
+  for (let i = 0; i < text.length; i += 1) {
+    let code = text.charCodeAt(i);
+    if (code < 128) {
+      bytes.push(code);
+    } else if (code < 2048) {
+      bytes.push(192 | (code >> 6), 128 | (code & 63));
+    } else if (code >= 55296 && code <= 56319 && i + 1 < text.length) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 56320 && next <= 57343) {
+        code = 65536 + ((code - 55296) << 10) + (next - 56320);
+        i += 1;
+        bytes.push(240 | (code >> 18), 128 | ((code >> 12) & 63), 128 | ((code >> 6) & 63), 128 | (code & 63));
+      } else {
+        bytes.push(224 | (code >> 12), 128 | ((code >> 6) & 63), 128 | (code & 63));
+      }
+    } else {
+      bytes.push(224 | (code >> 12), 128 | ((code >> 6) & 63), 128 | (code & 63));
+    }
+  }
+  return new Uint8Array(bytes);
+}
 function md5Hex(value) {
-  return crypto.createHash("md5").update(String(value), "utf8").digest("hex");
+  const bytes = utf8Bytes(value);
+  const bitLength = bytes.length * 8;
+  const paddedLength = (((bytes.length + 8) >> 6) + 1) * 64;
+  const buffer = new Uint8Array(paddedLength);
+  buffer.set(bytes);
+  buffer[bytes.length] = 128;
+  const view = new DataView(buffer.buffer);
+  view.setUint32(paddedLength - 8, bitLength >>> 0, true);
+  view.setUint32(paddedLength - 4, Math.floor(bitLength / 4294967296), true);
+  const shifts = [
+    7, 12, 17, 22, 5, 9, 14, 20,
+    4, 11, 16, 23, 6, 10, 15, 21
+  ];
+  const constants = [
+    0xd76aa478, 0xe8c7b756, 0x242070db, 0xc1bdceee,
+    0xf57c0faf, 0x4787c62a, 0xa8304613, 0xfd469501,
+    0x698098d8, 0x8b44f7af, 0xffff5bb1, 0x895cd7be,
+    0x6b901122, 0xfd987193, 0xa679438e, 0x49b40821,
+    0xf61e2562, 0xc040b340, 0x265e5a51, 0xe9b6c7aa,
+    0xd62f105d, 0x02441453, 0xd8a1e681, 0xe7d3fbc8,
+    0x21e1cde6, 0xc33707d6, 0xf4d50d87, 0x455a14ed,
+    0xa9e3e905, 0xfcefa3f8, 0x676f02d9, 0x8d2a4c8a,
+    0xfffa3942, 0x8771f681, 0x6d9d6122, 0xfde5380c,
+    0xa4beea44, 0x4bdecfa9, 0xf6bb4b60, 0xbebfbc70,
+    0x289b7ec6, 0xeaa127fa, 0xd4ef3085, 0x04881d05,
+    0xd9d4d039, 0xe6db99e5, 0x1fa27cf8, 0xc4ac5665,
+    0xf4292244, 0x432aff97, 0xab9423a7, 0xfc93a039,
+    0x655b59c3, 0x8f0ccc92, 0xffeff47d, 0x85845dd1,
+    0x6fa87e4f, 0xfe2ce6e0, 0xa3014314, 0x4e0811a1,
+    0xf7537e82, 0xbd3af235, 0x2ad7d2bb, 0xeb86d391
+  ];
+  let a0 = 0x67452301;
+  let b0 = 0xefcdab89;
+  let c0 = 0x98badcfe;
+  let d0 = 0x10325476;
+  for (let offset = 0; offset < paddedLength; offset += 64) {
+    let a = a0;
+    let b = b0;
+    let c = c0;
+    let d = d0;
+    for (let i = 0; i < 64; i += 1) {
+      let f;
+      let g;
+      if (i < 16) {
+        f = (b & c) | (~b & d);
+        g = i;
+      } else if (i < 32) {
+        f = (d & b) | (~d & c);
+        g = (5 * i + 1) % 16;
+      } else if (i < 48) {
+        f = b ^ c ^ d;
+        g = (3 * i + 5) % 16;
+      } else {
+        f = c ^ (b | ~d);
+        g = (7 * i) % 16;
+      }
+      const word = view.getUint32(offset + g * 4, true);
+      const sum = (a + f + constants[i] + word) >>> 0;
+      const shift = shifts[Math.floor(i / 16) * 4 + (i % 4)];
+      const rotated = ((sum << shift) | (sum >>> (32 - shift))) >>> 0;
+      const nextB = (b + rotated) >>> 0;
+      a = d;
+      d = c;
+      c = b;
+      b = nextB;
+    }
+    a0 = (a0 + a) >>> 0;
+    b0 = (b0 + b) >>> 0;
+    c0 = (c0 + c) >>> 0;
+    d0 = (d0 + d) >>> 0;
+  }
+  const digest = new Uint8Array(16);
+  const digestView = new DataView(digest.buffer);
+  digestView.setUint32(0, a0, true);
+  digestView.setUint32(4, b0, true);
+  digestView.setUint32(8, c0, true);
+  digestView.setUint32(12, d0, true);
+  let hex = "";
+  for (let i = 0; i < digest.length; i += 1) hex += digest[i].toString(16).padStart(2, "0");
+  return hex;
 }
 
 // src/library.ts
@@ -420,6 +491,7 @@ function ascii(data, start, length) {
 var LEGACY_MARKERS = /<!--\s*\/?readest:(?:highlight(?:s)?)\b[^>]*-->/g;
 var LEGACY_HELP = /<!--\s*Write freely here,[\s\S]*?preserves your prose\.\s*-->/g;
 function annotationWebUrl(annotation) {
+  if (annotation.source === "koreader") return "";
   const base = `https://web.readest.com/o/book/${encodeURIComponent(annotation.book_hash)}/annotation/${encodeURIComponent(annotation.id)}`;
   return annotation.cfi ? `${base}?cfi=${encodeURIComponent(annotation.cfi).replace(/[!'()*]/g, (char) => `%${char.charCodeAt(0).toString(16).toUpperCase()}`)}` : base;
 }
@@ -1022,6 +1094,103 @@ function groupAnnotations(items) {
   return result;
 }
 
+// --- Note sources: Readest / KOReader (Crosspoint clippings) / combined ---
+function normalizeNoteSource(value) {
+  return String(value ?? "").trim().toLowerCase() === "koreader" ? "koreader"
+    : String(value ?? "").trim().toLowerCase() === "combined" ? "combined" : "readest";
+}
+function normalizeTitleForMatch(value) {
+  return String(value ?? "")
+    .normalize("NFKC")
+    .toLowerCase()
+    .replace(/[\s\u3000]+/g, "")
+    .replace(/[^\p{L}\p{N}]/gu, "");
+}
+function secondsToIso(value) {
+  const seconds = Number(value);
+  if (!Number.isFinite(seconds) || seconds <= 0) return "";
+  const ms = seconds < 1e11 ? seconds * 1e3 : seconds;
+  const date = new Date(ms);
+  return Number.isNaN(date.getTime()) ? "" : date.toISOString();
+}
+// Convert a Crosspoint clipping into the internal annotation shape used by the writer.
+function clippingToAnnotation(clip, documentHash, source = "koreader") {
+  const created = secondsToIso(clip.created_at);
+  const updated = secondsToIso(clip.updated_at ?? clip.created_at);
+  const page = Number.isFinite(Number(clip.start_page)) && Number(clip.start_page) > 0 ? Number(clip.start_page) : null;
+  const cfiParts = [];
+  if (clip.chapter) cfiParts.push(String(clip.chapter));
+  if (clip.spine != null) cfiParts.push(`spine:${clip.spine}`);
+  if (clip.start_offset != null) cfiParts.push(`offset:${clip.start_offset}`);
+  return {
+    id: `kr-${clip.id}`,
+    type: "annotation",
+    book_hash: documentHash,
+    text: cleanText(clip.text ?? ""),
+    note: cleanText(clip.note ?? ""),
+    color: normalizeColor(clip.color ?? "yellow"),
+    page,
+    cfi: cfiParts.join("|"),
+    created_at: created || updated || "1970-01-01T00:00:00.000Z",
+    updated_at: updated || created || "1970-01-01T00:00:00.000Z",
+    source
+  };
+}
+// Build a library book object from a Crosspoint document + progress metadata.
+function koreaderBook(document, meta) {
+  const title = meta?.title || meta?.filename?.replace(/\.[^.]+$/, "") || "Untitled book";
+  return {
+    book_hash: document,
+    title,
+    author: meta?.author || meta?.authors || "Unknown author",
+    updated_at: meta?.timestamp ? secondsToIso(meta.timestamp) : "",
+    progress: null,
+    format: "",
+    metadata: "",
+    source: "koreader"
+  };
+}
+function dedupeAnnotations(primary, secondary) {
+  const keyOf = (item) => normalizeTitleForMatch(item.text ?? "");
+  const result = [...primary];
+  const seen = new Map();
+  for (const item of result) {
+    const key = keyOf(item);
+    if (key) seen.set(key, item);
+  }
+  let merged = 0;
+  for (const item of secondary) {
+    const key = keyOf(item);
+    if (key && seen.has(key)) {
+      const existing = seen.get(key);
+      // Keep the more complete note when one side is empty.
+      if (!cleanText(existing.note ?? "") && cleanText(item.note ?? "")) {
+        existing.note = item.note;
+      }
+      merged += 1;
+      continue;
+    }
+    result.push(item);
+    if (key) seen.set(key, item);
+  }
+  return { annotations: result, merged };
+}
+// Map Crosspoint document hashes to Readest book hashes by normalized title.
+function buildDocumentToBookHash(crosspointBooks, readestBooks) {
+  const map = /* @__PURE__ */ new Map();
+  const readestByTitle = /* @__PURE__ */ new Map();
+  for (const book of readestBooks ?? []) {
+    const key = normalizeTitleForMatch(book.title);
+    if (key && book.book_hash && !readestByTitle.has(key)) readestByTitle.set(key, book.book_hash);
+  }
+  for (const book of crosspointBooks ?? []) {
+    if (!book.document) continue;
+    const key = normalizeTitleForMatch(book.title ?? book.filename?.replace(/\.[^.]+$/, ""));
+    map.set(book.document, readestByTitle.get(key) ?? book.document);
+  }
+  return map;
+}
+
 // src/settings.ts
 var import_obsidian3 = require("obsidian");
 var ReadestSettingTab = class extends import_obsidian3.PluginSettingTab {
@@ -1265,6 +1434,18 @@ var ReadestSettingTab = class extends import_obsidian3.PluginSettingTab {
       },
       {
         type: "group",
+        heading: "笔记数据源",
+        items: [
+          {
+            name: "笔记划线来源",
+            desc: "选择同步到书籍笔记的划线来源：Readest 网页端、KOReader（从 Crosspoint 同步服务器读取划线），或两者合并。合并模式按划线文字去重（忽略空白/标点/大小写），优先保留 Readest 版本，并在一方缺少批注时补全另一方的批注；KOReader 独有的书也会生成笔记。切换后下一次同步生效。",
+            aliases: ["notes", "source", "koreader", "readest", "combined", "划线", "笔记来源"],
+            render: (setting) => this.renderNoteSource(setting)
+          }
+        ]
+      },
+      {
+        type: "group",
         heading: "Library",
         items: [
           { name: "Book notes folder", desc: "One editable Markdown note is created for each Readest book.", aliases: ["books", "notes", "location"], control: { type: "folder", key: "booksFolder", placeholder: "Readest/Books", validate: validateVaultPath } },
@@ -1291,7 +1472,12 @@ var ReadestSettingTab = class extends import_obsidian3.PluginSettingTab {
         items: [
           { name: "Sync on startup", desc: "Check for new books and highlights after Obsidian opens.", aliases: ["automatic import"], control: { type: "toggle", key: "syncOnStartup", defaultValue: true } },
           { name: "Polling interval", desc: "Minutes between checks while Obsidian is open. Set to 0 for manual sync only.", aliases: ["frequency", "automatic sync"], control: { type: "number", key: "pollMinutes", defaultValue: 15, min: 0, max: 1440, step: 1, validate: (value) => Number.isInteger(value) ? void 0 : "Use a whole number of minutes." } },
-          { name: "Sync now", desc: "Import the latest library and highlights. Nothing is written back to Readest.", aliases: ["import", "refresh"], disabled: () => !this.plugin.isConnected(), action: () => this.plugin.triggerSync(true) }
+          { name: "Sync now", desc: "Import the latest library and highlights. Nothing is written back to Readest or KOReader.", aliases: ["import", "refresh"], disabled: () => {
+            const src = normalizeNoteSource(this.plugin.settings.noteSource);
+            if (src === "koreader") return !this.plugin.isCrosspointConnected();
+            if (src === "combined") return !this.plugin.isConnected() && !this.plugin.isCrosspointConnected();
+            return !this.plugin.isConnected();
+          }, action: () => this.plugin.triggerSync(true) }
         ]
       }
     ];
@@ -1318,6 +1504,24 @@ var ReadestSettingTab = class extends import_obsidian3.PluginSettingTab {
         const source = normalizeStatsSource(value);
         await this.setControlValue("statsSource", source);
         new import_obsidian3.Notice(source === "readest" ? "阅读统计数据源已切换为 Readest。" : source === "combined" ? "阅读统计已切换为 Readest + Crosspoint 合计。" : "阅读统计数据源已切换为 Crosspoint。");
+        this.display();
+      });
+    });
+  }
+  renderNoteSource(setting) {
+    const plugin = this.plugin;
+    setting.addDropdown((dropdown) => {
+      dropdown.addOption("readest", "Readest")
+        .addOption("koreader", "KOReader")
+        .addOption("combined", "Readest + KOReader（合并去重）");
+      dropdown.setValue(normalizeNoteSource(plugin.settings.noteSource));
+      dropdown.onChange(async (value) => {
+        const source = normalizeNoteSource(value);
+        await this.setControlValue("noteSource", source);
+        if (source !== "readest" && !plugin.isCrosspointConnected()) {
+          new import_obsidian3.Notice("请先在上方 Account 区域连接 Crosspoint 账号，KOReader 划线从该服务器读取。", 6e3);
+        }
+        new import_obsidian3.Notice(source === "koreader" ? "笔记划线来源已切换为 KOReader。" : source === "combined" ? "笔记划线来源已切换为 Readest + KOReader 合并。" : "笔记划线来源已切换为 Readest。");
         this.display();
       });
     });
@@ -2775,12 +2979,13 @@ var DEFAULT_SETTINGS = {
   crosspointServer: "https://sync.crosspointreader.com",
   crosspointUsername: "",
   statsSource: "crosspoint",
+  noteSource: "readest",
   highlightTextColor: true,
   highlightTemplate: DEFAULT_HIGHLIGHT_TEMPLATE
 };
-var SESSION_SECRET_ID = "koreader-readest-sync-session";
+var SESSION_SECRET_ID = "readest-selective-sync-session";
 var LEGACY_SESSION_SECRET_ID = "readest-highlights-session";
-var CROSSPOINT_KEY_SECRET_ID = "koreader-readest-sync-crosspoint-key";
+var CROSSPOINT_KEY_SECRET_ID = "readest-selective-sync-crosspoint-key";
 var ReadestPlugin = class extends import_obsidian4.Plugin {
   settings = DEFAULT_SETTINGS;
   api = new ReadestApi(null);
@@ -2819,6 +3024,7 @@ var ReadestPlugin = class extends import_obsidian4.Plugin {
       crosspointServer: stored?.crosspointServer ?? DEFAULT_SETTINGS.crosspointServer,
       crosspointUsername: stored?.crosspointUsername ?? "",
       statsSource: normalizeStatsSource(stored?.statsSource),
+      noteSource: normalizeNoteSource(stored?.noteSource),
       highlightTextColor: stored?.highlightTextColor ?? DEFAULT_SETTINGS.highlightTextColor,
       highlightTemplate: migratedHighlightTemplate
     };
@@ -2908,7 +3114,7 @@ var ReadestPlugin = class extends import_obsidian4.Plugin {
       return;
     }
     setting.open();
-    if (typeof setting.openTabById === "function") setting.openTabById("koreader-readest-sync");
+    if (typeof setting.openTabById === "function") setting.openTabById("readest-selective-sync");
   }
   openStatsModal(onBack) {
     const source = normalizeStatsSource(this.settings.statsSource);
@@ -3001,22 +3207,91 @@ var ReadestPlugin = class extends import_obsidian4.Plugin {
     });
   }
   async performSync(showNotice) {
-    this.setStatus("syncing", "Readest: syncing\u2026");
+    const source = normalizeNoteSource(this.settings.noteSource);
+    this.setStatus("syncing", "Syncing\u2026");
     try {
-      const [bookResponse, noteResponse] = await Promise.all([this.api.pull("books"), this.api.pull("notes")]);
-      syncKnownBooks(this.settings, bookResponse.books ?? []);
+      let books = [];
+      let annotations = [];
+      let mergedCount = 0;
+
+      if (source === "koreader") {
+        if (!this.crosspoint.isReady()) throw new Error("请先在插件设置中连接 Crosspoint 账号（KOReader 划线来源）。");
+        const [clippings, progressBooks] = await Promise.all([this.crosspoint.fetchClippings(), this.crosspoint.fetchProgressBooks()]);
+        const bookByDoc = /* @__PURE__ */ new Map();
+        for (const book of progressBooks) if (book.document) bookByDoc.set(book.document, book);
+        const docsWithClips = /* @__PURE__ */ new Set();
+        for (const clip of clippings) {
+          if (!clip?.text || !clip.document) continue;
+          docsWithClips.add(clip.document);
+          annotations.push(clippingToAnnotation(clip, clip.document));
+        }
+        for (const doc of docsWithClips) {
+          const meta = bookByDoc.get(doc);
+          books.push(koreaderBook(doc, meta));
+        }
+      } else {
+        const [bookResponse, noteResponse] = await Promise.all([this.api.pull("books"), this.api.pull("notes")]);
+        books = bookResponse.books ?? [];
+        annotations = noteResponse.notes ?? [];
+        syncKnownBooks(this.settings, books);
+        if (source === "combined") {
+          if (this.crosspoint.isReady()) {
+            let koAnnotations = [];
+            let koBooks = [];
+            try {
+              const [clippings, progressBooks] = await Promise.all([this.crosspoint.fetchClippings(), this.crosspoint.fetchProgressBooks()]);
+              const bookByDoc = /* @__PURE__ */ new Map();
+              for (const book of progressBooks) if (book.document) bookByDoc.set(book.document, book);
+              const docToHash = buildDocumentToBookHash(progressBooks, books);
+              const docsWithClips = /* @__PURE__ */ new Set();
+              for (const clip of clippings) {
+                if (!clip?.text || !clip.document) continue;
+                docsWithClips.add(clip.document);
+                koAnnotations.push(clippingToAnnotation(clip, docToHash.get(clip.document) ?? clip.document));
+              }
+              const readestHashes = new Set(books.map((book) => book.book_hash));
+              for (const doc of docsWithClips) {
+                const mapped = docToHash.get(doc) ?? doc;
+                if (readestHashes.has(mapped)) continue;
+                koBooks.push(koreaderBook(doc, bookByDoc.get(doc)));
+              }
+              const perBook = groupAnnotations(koAnnotations);
+              for (const [bookHash, items] of perBook) {
+                const existing = annotations.filter((item) => item.book_hash === bookHash && !item.deleted_at);
+                const result = dedupeAnnotations(existing, items);
+                annotations = annotations.filter((item) => !(item.book_hash === bookHash && !item.deleted_at));
+                annotations.push(...result.annotations);
+                mergedCount += result.merged;
+              }
+              books = books.concat(koBooks);
+              syncKnownBooks(this.settings, koBooks);
+            } catch {
+              // Combined mode degrades gracefully to Readest-only when Crosspoint is unavailable.
+            }
+          }
+        }
+      }
+
+      // Ensure KOReader-only books are included when onlySelected filtering is active.
+      if (this.settings.onlySelected === true) {
+        const extra = books.filter((book) => String(book.book_hash ?? "").length > 0 && !this.settings.selectedBooks.includes(book.book_hash));
+        for (const book of extra) if (book.source === "koreader") this.settings.selectedBooks.push(book.book_hash);
+      }
+
       const writer = new LibraryWriter(this.app, this.settings, this.highlightState, this.api);
-      const summary = await writer.write(bookResponse.books ?? [], noteResponse.notes ?? []);
+      const summary = await writer.write(books, annotations);
       const refreshedSession = this.api.getSession();
       if (refreshedSession) this.app.secretStorage.setSecret(SESSION_SECRET_ID, JSON.stringify(refreshedSession));
       await this.saveSettings();
-      const message = `Readest: ${summary.books} books \xB7 ${summary.newHighlights} new highlights`;
+      const sourceLabel = source === "koreader" ? "KOReader" : source === "combined" ? "合并" : "Readest";
+      const mergeNote = mergedCount ? ` \xB7 ${mergedCount} duplicates merged` : "";
+      const message = `${sourceLabel}: ${summary.books} books \xB7 ${summary.newHighlights} new highlights${mergeNote}`;
       this.setStatus("ready", message);
       if (showNotice) new import_obsidian4.Notice(message);
       return summary;
     } catch (error) {
-      const message = error instanceof Error ? error.message : "Readest sync failed.";
-      this.setStatus("error", `Readest: ${message}`);
+      const message = error instanceof Error ? error.message : "Sync failed.";
+      this.setStatus("error", message);
       if (showNotice) new import_obsidian4.Notice(message, 8e3);
       throw error;
     }
