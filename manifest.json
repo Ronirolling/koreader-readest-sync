@@ -1,10 +1,10 @@
 {
   "id": "koreader-readest-sync",
   "name": "Koreader + Readest Sync",
-  "version": "1.0.7",
+  "version": "1.0.8",
   "minAppVersion": "1.13.1",
   "description": "Sync selected Readest books and highlights into your vault, with reading statistics from Readest and Crosspoint.",
   "author": "Ronirolling",
   "authorUrl": "https://github.com/Ronirolling",
-  "isDesktopOnly": true
+  "isDesktopOnly": false
 }
